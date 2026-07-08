@@ -46,9 +46,11 @@ master **`c264f65`** (Jul 2026). `patches/gfx1151-21284.diff` is the same change
 Two files from the [gist](https://gist.github.com/pedapudi/183f337e687630a43eacb293e157c9bd)
 are **deliberately omitted**:
 
-- **`mmvq.cu`** — adds an `MMVQ_PARAMETERS_RDNA3_5` enum but no matching entry in the param
-  selection chain (uncertain fall-through). It's a *generation* (mat-vec) kernel, not prefill,
-  so it's excluded pending verification that the enum path is wired correctly.
+- **`mmvq.cu`** — vetted and confirmed a **no-op** for gfx1151: the gist reroutes it to an
+  `MMVQ_PARAMETERS_RDNA3_5` enum that has no param branch, so it resolves to the same
+  `nwarps=1, rows=1` defaults as RDNA2. A real *generation* tune would need a measured `nwarps`
+  whitelist (arch-specific — RDNA4 accelerates Q4_K/Q5_K, RDNA3.0 regresses on them). See
+  [`notes/mmvq.md`](notes/mmvq.md).
 - **`concat.cu`** — a loop-invariant hoist in a non-hot kernel (negligible), and its hunk did
   not apply to `a410713`.
 
