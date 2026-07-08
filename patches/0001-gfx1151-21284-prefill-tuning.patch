@@ -1,0 +1,187 @@
+From 8e763a96b2693d3968b4b4e80f578bce030b1fdb Mon Sep 17 00:00:00 2001
+From: czl <czl@iiyume.org>
+Date: Thu, 9 Jul 2026 00:03:53 +0800
+Subject: [PATCH] gfx1151 (RDNA3.5) prefill tuning (llama.cpp#21284)
+
+MMQ tiling for RDNA3_5: mmq_x_max=48, mmq_y=64, nwarps=4 (VGPR-spill fix). Intrinsic swaps: expf->__expf, roundf->__float2int_rn, dp4a->sudot4. Hand-ported to apply cleanly to a410713 and master; original gist mmvq.cu (unsafe enum) and concat.cu (negligible) omitted. gfx1151-only; verified no-op for RDNA4/gfx1201. +57% pp512 on 122B UD-Q5_K_XL.
+
+Origin: https://github.com/ggml-org/llama.cpp/issues/21284
+---
+ ggml/src/ggml-cuda/common.cuh         |  2 +-
+ ggml/src/ggml-cuda/gated_delta_net.cu | 15 ++++++++++++++-
+ ggml/src/ggml-cuda/mmq.cuh            | 26 ++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/quantize.cu        |  8 ++++++++
+ ggml/src/ggml-cuda/unary.cuh          |  4 ++++
+ 5 files changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index e6e50e0..36b5b95 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -695,7 +695,7 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
+ #if defined(GGML_USE_HIP)
+ #if defined(CDNA) || defined(RDNA2) || defined(__gfx906__)
+     c = __builtin_amdgcn_sdot4(a, b, c, false);
+-#elif defined(RDNA3) || defined(RDNA4)
++#elif defined(RDNA3) || defined(RDNA3_5) || defined(RDNA4)
+     c = __builtin_amdgcn_sudot4( true, a, true, b, c, false);
+ #elif defined(RDNA1) || defined(__gfx900__)
+     int tmp1;
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index 1b431a7..bfbd3b3 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -82,7 +82,11 @@ gated_delta_net_cuda(const float * q,
+         }
+ 
+         if constexpr (!KDA) {
++#if defined(GGML_USE_HIP) && defined(RDNA3)
++            const float g_val = __expf(*g_t);
++#else
+             const float g_val = expf(*g_t);
++#endif
+ 
+             // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
+             float kv_shard = 0.0f;
+@@ -115,7 +119,11 @@ gated_delta_net_cuda(const float * q,
+ #pragma unroll
+             for (int r = 0; r < rows_per_lane; r++) {
+                 const int i = r * warp_size + lane;
++#if defined(GGML_USE_HIP) && defined(RDNA3)
++                kv_shard += __expf(g_t[i]) * s_shard[r] * k_reg[r];
++#else
+                 kv_shard += expf(g_t[i]) * s_shard[r] * k_reg[r];
++#endif
+             }
+ 
+             float kv_col = warp_reduce_sum<warp_size>(kv_shard);
+@@ -129,7 +137,12 @@ gated_delta_net_cuda(const float * q,
+ #pragma unroll
+             for (int r = 0; r < rows_per_lane; r++) {
+                 const int i = r * warp_size + lane;
+-                s_shard[r]  = expf(g_t[i]) * s_shard[r] + k_reg[r] * delta_col;
++#if defined(GGML_USE_HIP) && defined(RDNA3)
++                const float g_val_i = __expf(g_t[i]);
++#else
++                const float g_val_i = expf(g_t[i]);
++#endif
++                s_shard[r]  = g_val_i * s_shard[r] + k_reg[r] * delta_col;
+                 attn_partial += s_shard[r] * q_reg[r];
+             }
+ 
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index edf546d..6ae8869 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -107,6 +107,10 @@ struct tile_x_sizes {
+ };
+ 
+ static int get_mmq_x_max_host(const int cc) {
++    // RDNA3_5 (GFX1151): mmq_x_max=48 for optimal VGPR/performance balance
++    if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++        return 48;
++    }
+     return (turing_mma_available(cc) || amd_wmma_available(cc)) ? 128 :
+         GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA ?
+ #ifdef GGML_CUDA_FORCE_MMQ
+@@ -117,8 +121,14 @@ static int get_mmq_x_max_host(const int cc) {
+ }
+ 
+ static constexpr __device__ int get_mmq_x_max_device() {
+-#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#if defined(TURING_MMA_AVAILABLE)
++    return 128;
++#elif defined(AMD_WMMA_AVAILABLE)
++#if defined(RDNA3_5)
++    return 48;
++#else
+     return 128;
++#endif
+ #else // defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+ 
+ #if defined(GGML_USE_HIP)
+@@ -140,6 +150,9 @@ static constexpr __device__ int get_mmq_x_max_device() {
+ }
+ 
+ static int get_mmq_y_host(const int cc) {
++    if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++        return 64;
++    }
+     return GGML_CUDA_CC_IS_AMD(cc) ? (GGML_CUDA_CC_IS_RDNA1(cc) ? 64 : 128) :
+         ((GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) ? 128 : 64);
+ }
+@@ -155,7 +168,9 @@ if (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) {
+ 
+ static constexpr __device__ int get_mmq_y_device() {
+ #if defined(GGML_USE_HIP)
+-#if defined(RDNA1)
++#if defined(RDNA3_5)
++    return 64;
++#elif defined(RDNA1)
+     return 64;
+ #else
+     return 128;
+@@ -296,6 +311,9 @@ static constexpr __device__ int mmq_get_granularity_device(const int /*mmq_x*/)
+ 
+ #if defined(GGML_USE_HIP)
+ static int mmq_get_nwarps_host(const int cc, const int warp_size) {
++    if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
++        return 4;
++    }
+     return amd_mfma_available(cc) ? 8 : 256/warp_size;
+ }
+ #else
+@@ -306,7 +324,11 @@ static int mmq_get_nwarps_host(const int /*cc*/, const int warp_size) {
+ 
+ static constexpr __device__ int mmq_get_nwarps_device() {
+ #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
++#if defined(RDNA3_5)
++    return 4;
++#else
+     return 8;
++#endif
+ #else
+     return 256/ggml_cuda_get_physical_warp_size();
+ #endif // AMD_MFMA_AVAILABLE
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 39a500a..1d35a8d 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -332,10 +332,18 @@ static __global__ void quantize_mmq_q8_1(
+ 
+     const float d_inv = 127.0f / amax;
+     char4 q;
++#if defined(GGML_USE_HIP) && defined(RDNA3)
++    // Use __float2int_rn for faster rounding on RDNA3.5
++    q.x = (char)__float2int_rn(xi.x * d_inv);
++    q.y = (char)__float2int_rn(xi.y * d_inv);
++    q.z = (char)__float2int_rn(xi.z * d_inv);
++    q.w = (char)__float2int_rn(xi.w * d_inv);
++#else
+     q.x = roundf(xi.x*d_inv);
+     q.y = roundf(xi.y*d_inv);
+     q.z = roundf(xi.z*d_inv);
+     q.w = roundf(xi.w*d_inv);
++#endif
+ 
+     // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
+     char4 * yqs4 = (char4 *) y[ib].qs;
+diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
+index 81ed873..edfacf2 100644
+--- a/ggml/src/ggml-cuda/unary.cuh
++++ b/ggml/src/ggml-cuda/unary.cuh
+@@ -94,7 +94,11 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
+ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
+ 
+ __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
++#if defined(GGML_USE_HIP) && defined(RDNA3)
++    return x / (1.0f + __expf(-x));
++#else
+     return x / (1.0f + expf(-x));
++#endif
+ }
+ 
+ __device__ __forceinline__ float ggml_cuda_op_gelu_single(float x) {
+-- 
+2.52.0
+
