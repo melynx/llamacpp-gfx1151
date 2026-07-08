@@ -36,7 +36,26 @@ Q5_K (122B, iGPU) and Q4_K (27B) — exactly the types RDNA4 accelerates but RDN
 is a *generation* (mat-vec / MoE `MUL_MAT_ID`) kernel, and our `tg` is memory-bound (~23.6 t/s),
 so any win is likely single-digit % at most.
 
-**Status:** not pursued. A tuned `RDNA3_5` branch would need a `tg` benchmark sweep across quant
-types on gfx1151 to decide the whitelist; excluded from the prefill-focused patchset until/unless
-that measurement shows a real gain. `concat.cu` is likewise excluded (loop micro-opt in a non-hot
-kernel; hunk also didn't apply to a410713).
+## Sweep results (measured, 2026-07-09)
+
+Built `libggml-hip.so` variants giving the `RDNA3_5` mmvq path `nwarps ∈ {2,4,8}` for the K-quant
+whitelist and measured `tg128` on the iGPU (gfx1151), vs the `nwarps=1` baseline:
+
+| nwarps | 122B Q5_K | 35B-A3B Q4_K |
+|---:|---:|---:|
+| 1 (baseline) | 23.36 | **49.87 (best)** |
+| 2 | **23.93 (+2.4%)** | 49.47 (−0.8%) |
+| 4 | 21.70 (−7%) | 42.91 (−14%) |
+| 8 | 19.43 (−17%) | 33.45 (−33%) |
+
+**Conclusions:**
+- The optimum is **per-quant, not universal**: `nwarps=2` gives a real +2.4% on **Q5_K** but is
+  flat/slightly-negative on **Q4_K**.
+- **`nwarps` 4 and 8 regress hard on both** — the RDNA4-style broad `nwarps=8` whitelist (what the
+  gist's routing was heading toward) would have *hurt* every gfx1151 workload. **gfx1151 ≠ RDNA4
+  for mmvq** — it behaves closer to RDNA3.0's caution about K-quants.
+
+**Status:** the only defensible tune is `nwarps=2` gated to **Q5_K only** (+2.4% on the 122B, safe
+elsewhere). Marginal and single-type, so left out of the prefill-focused patchset unless explicitly
+wanted as a separate `0002`. `concat.cu` is likewise excluded (loop micro-opt in a non-hot kernel;
+hunk also didn't apply to a410713).
